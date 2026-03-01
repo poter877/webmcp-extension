@@ -10,6 +10,8 @@
     "package": "plasmo package"
   },
   "dependencies": {
+    "@ai-sdk/openai": "^3.0.37",
+    "ai": "^6.0.105",
     "plasmo": "0.90.5",
     "react": "18.2.0",
     "react-dom": "18.2.0"
@@ -24,7 +26,11 @@
     "typescript": "5.3.3"
   },
   "manifest": {
-    "permissions": ["sidePanel", "scripting", "tabs"],
+    "permissions": [
+      "sidePanel",
+      "scripting",
+      "tabs"
+    ],
     "host_permissions": [
       "https://*/*"
     ]

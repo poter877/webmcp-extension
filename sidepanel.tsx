@@ -1,3 +1,5 @@
+import { createOpenAI } from "@ai-sdk/openai"
+import { dynamicTool, generateText, jsonSchema, stepCountIs } from "ai"
 import { useEffect, useMemo, useState } from "react"
 
 import "./sidepanel.css"
@@ -8,29 +10,148 @@ type ToolItem = {
   inputSchema?: unknown
 }
 
-const formatInputSchema = (inputSchema: unknown) => {
+type PromptAIOptions = {
+  prompt: string
+  tabId: number
+  tools: ToolItem[]
+  apiKey: string
+  modelId: string
+  onLog: (line: string) => void
+}
+
+const FALLBACK_SCHEMA = {
+  type: "object",
+  properties: {},
+  additionalProperties: true
+}
+
+const parseJson = (value: string) => {
+  try {
+    return JSON.parse(value)
+  } catch {
+    return null
+  }
+}
+
+const normalizeInputSchema = (inputSchema: unknown) => {
   if (typeof inputSchema === "string") {
-    try {
-      return JSON.stringify(JSON.parse(inputSchema), null, 2)
-    } catch {
-      return inputSchema
+    const parsed = parseJson(inputSchema)
+    if (parsed && typeof parsed === "object") {
+      return parsed
     }
+    return FALLBACK_SCHEMA
   }
 
-  if (typeof inputSchema === "object" && inputSchema !== null) {
-    try {
-      return JSON.stringify(inputSchema, null, 2)
-    } catch {
-      return String(inputSchema)
-    }
+  if (inputSchema && typeof inputSchema === "object") {
+    return inputSchema
   }
 
-  return ""
+  return FALLBACK_SCHEMA
+}
+
+const formatInputSchema = (inputSchema: unknown) => {
+  try {
+    return JSON.stringify(normalizeInputSchema(inputSchema), null, 2)
+  } catch {
+    return String(inputSchema ?? "")
+  }
+}
+
+const formatLogValue = (value: unknown) => {
+  if (typeof value === "string") {
+    return value
+  }
+
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return String(value)
+  }
+}
+
+const promptAI = async ({
+  prompt,
+  tabId,
+  tools,
+  apiKey,
+  modelId,
+  onLog
+}: PromptAIOptions) => {
+  const openai = createOpenAI({ apiKey })
+
+  const runtimeTools = Object.fromEntries(
+    tools
+      .filter((tool): tool is ToolItem & { name: string } => Boolean(tool.name))
+      .map((tool) => [
+        tool.name,
+        dynamicTool({
+          description: tool.description ?? "",
+          inputSchema: jsonSchema(normalizeInputSchema(tool.inputSchema)),
+          execute: async (input) => {
+            const inputArgs = JSON.stringify(input ?? {})
+            onLog(`AI calling tool "${tool.name}" with ${inputArgs}`)
+
+            try {
+              const response = await chrome.tabs.sendMessage(tabId, {
+                action: "EXECUTE_TOOL",
+                name: tool.name,
+                inputArgs
+              })
+
+              const error =
+                response && typeof response === "object"
+                  ? (response as { error?: string }).error
+                  : undefined
+
+              if (error) {
+                throw new Error(error)
+              }
+
+              const rawResult =
+                response && typeof response === "object" && "result" in response
+                  ? (response as { result: unknown }).result
+                  : response
+
+              const parsedResult =
+                typeof rawResult === "string" ? parseJson(rawResult) ?? rawResult : rawResult
+
+              onLog(`Tool "${tool.name}" result: ${formatLogValue(parsedResult)}`)
+              return parsedResult
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error)
+              onLog(`Error executing tool "${tool.name}": ${message}`)
+              return { error: message }
+            }
+          }
+        })
+      ])
+  )
+
+  const result = await generateText({
+    model: openai(modelId),
+    system:
+      "You are an assistant that can call browser tools. Use tools when needed, then answer clearly.",
+    prompt,
+    tools: runtimeTools,
+    stopWhen: stepCountIs(8)
+  })
+
+  const finalText = result.text?.trim() ?? ""
+  if (finalText.length > 0) {
+    onLog(`AI result: ${finalText}`)
+  } else {
+    onLog("AI response has no text.")
+  }
+
+  return result
 }
 
 function IndexSidePanel() {
   const [tools, setTools] = useState<ToolItem[]>([])
   const [status, setStatus] = useState("")
+  const [userPrompt, setUserPrompt] = useState("")
+  const [promptResults, setPromptResults] = useState("")
+  const [isPrompting, setIsPrompting] = useState(false)
 
   const tableRows = useMemo(
     () =>
@@ -42,6 +163,96 @@ function IndexSidePanel() {
       })),
     [tools]
   )
+
+  const appendPromptLog = (line: string) => {
+    setPromptResults((prev) => `${prev}${line}\n`)
+  }
+
+  const handlePromptAI = async () => {
+    if (isPrompting) {
+      return
+    }
+
+    const message = userPrompt.trim()
+    if (!message) {
+      return
+    }
+
+    const [tab] = await chrome.tabs.query({
+      active: true,
+      currentWindow: true
+    })
+
+    if (!tab?.id) {
+      setStatus("No active tab")
+      return
+    }
+
+    const apiKey =
+      localStorage.getItem("openai_api_key")?.trim() ??
+      localStorage.getItem("OPENAI_API_KEY")?.trim() ??
+      ""
+
+    if (!apiKey) {
+      setStatus("Missing OpenAI API key. Click 'Set OpenAI API key' first.")
+      return
+    }
+
+    const modelId = localStorage.getItem("model")?.trim() || "gpt-4.1-mini"
+
+    setUserPrompt("")
+    appendPromptLog(`User prompt: "${message}"`)
+    setIsPrompting(true)
+
+    try {
+      await promptAI({
+        prompt: message,
+        tabId: tab.id,
+        tools,
+        apiKey,
+        modelId,
+        onLog: appendPromptLog
+      })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      appendPromptLog(`Error: ${message}`)
+    } finally {
+      setIsPrompting(false)
+    }
+  }
+
+  const handleReset = () => {
+    setPromptResults("")
+  }
+
+  const handleSetApiKey = () => {
+    const current = localStorage.getItem("openai_api_key") ?? ""
+    const value = window.prompt("Enter OpenAI API key", current)
+
+    if (value === null) {
+      return
+    }
+
+    const nextValue = value.trim()
+    if (!nextValue) {
+      localStorage.removeItem("openai_api_key")
+      setStatus("OpenAI API key removed")
+      return
+    }
+
+    localStorage.setItem("openai_api_key", nextValue)
+    setStatus("OpenAI API key saved")
+  }
+
+  const handleCopyTrace = async () => {
+    try {
+      await navigator.clipboard.writeText(promptResults)
+      setStatus("Trace copied to clipboard")
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      setStatus(`Failed to copy trace: ${message}`)
+    }
+  }
 
   useEffect(() => {
     let activeTabId: number | undefined
@@ -69,9 +280,13 @@ function IndexSidePanel() {
     void requestTools()
 
     const onMessage = (
-      { tools: nextTools, url }: { tools?: unknown; url?: string },
+      { tools: nextTools, url, message }: { tools?: unknown; url?: string; message?: string },
       sender: chrome.runtime.MessageSender
     ) => {
+      if (typeof message === "string" && message.length > 0) {
+        setStatus(message)
+      }
+
       if (!Array.isArray(nextTools)) {
         return
       }
@@ -140,25 +355,30 @@ function IndexSidePanel() {
       <div className="section-content">
         <div className="form-group">
           <label htmlFor="userPromptText">User Prompt</label>
-          <textarea id="userPromptText" />
+          <textarea
+            id="userPromptText"
+            onChange={(event) => setUserPrompt(event.target.value)}
+            placeholder="Ask the agent to use tools on this page..."
+            value={userPrompt}
+          />
         </div>
 
         <div className="form-group">
-          <button disabled id="promptBtn">
-            Send
+          <button disabled={isPrompting || userPrompt.trim().length === 0} id="promptBtn" onClick={() => void handlePromptAI()}>
+            {isPrompting ? "Running..." : "Send"}
           </button>
-          <button className="secondary" disabled id="resetBtn">
+          <button className="secondary" disabled={promptResults.length === 0} id="resetBtn" onClick={handleReset}>
             Reset
           </button>
-          <button className="secondary" id="apiKeyBtn">
-            Set Gemini API key
+          <button className="secondary" id="apiKeyBtn" onClick={handleSetApiKey}>
+            Set OpenAI API key
           </button>
-          <button className="secondary" id="traceBtn">
+          <button className="secondary" id="traceBtn" onClick={() => void handleCopyTrace()}>
             Copy trace
           </button>
         </div>
 
-        <pre id="promptResults" />
+        <pre id="promptResults">{promptResults}</pre>
 
         <div className="form-group">
           <label htmlFor="toolNames">Tool</label>
