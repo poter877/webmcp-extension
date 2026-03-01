@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "skills": {
+    "plasmo-extension-architect": {
+      "source": "shipshitdev/library",
+      "sourceType": "github",
+      "computedHash": "efcac49a13e31f0cb0ce75c8dcea5e6ce00a19f694b0cff6781de172edb969da"
+    }
+  }
+}
