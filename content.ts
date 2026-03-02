@@ -87,31 +87,112 @@ const getCrossDocumentToolResult = async (targetFrame: HTMLIFrameElement) => {
 
 console.debug("[WebMCP] Content script injected")
 
+type ToolsPayload = { tools: unknown[]; url: string; updatedAt: number }
+
+type ToolsMessagePayload = ToolsPayload | { message: string }
+
+let lastToolsPayload: ToolsPayload | null = null
+const CACHE_TTL_MS = 2000
+
+/**
+ * Every message emitted from the content script declares a `kind` so
+ * consumers can distinguish cached snapshots from freshly fetched data
+ * or failures:
+ * - "cache": warm payload pulled from `lastToolsPayload`.
+ * - "fresh": newly listed tools that should update cache + badge counts.
+ * - "error": refresh failure details; UI may continue showing cached data.
+ */
+const sendToolsMessage = (
+  kind: "cache" | "fresh" | "error",
+  payload: ToolsMessagePayload
+) => {
+  chrome.runtime.sendMessage({ ...payload, kind })
+}
+
+const cacheMatchesCurrentPage = () => {
+  return !!lastToolsPayload && lastToolsPayload.url === location.href
+}
+
+const emitCachedTools = () => {
+  if (!cacheMatchesCurrentPage()) {
+    if (lastToolsPayload) {
+      console.debug(
+        "[WebMCP] Skipping cache emit; page changed",
+        {
+          cachedUrl: lastToolsPayload.url,
+          currentUrl: location.href,
+        }
+      )
+    }
+    return
+  }
+
+  sendToolsMessage("cache", lastToolsPayload)
+}
+
+const shouldRefresh = () => {
+  if (!lastToolsPayload) return true
+
+  if (lastToolsPayload.url !== location.href) {
+    console.debug("[WebMCP] Forcing refresh; page changed", {
+      cachedUrl: lastToolsPayload.url,
+      currentUrl: location.href,
+    })
+    return true
+  }
+
+  return Date.now() - lastToolsPayload.updatedAt >= CACHE_TTL_MS
+}
+
 let toolsChangedCallbackRegistered = false
 
 const listTools = () => {
   const modelContextTesting = requireModelContextTesting()
   const tools = modelContextTesting.listTools()
-
-  console.debug(`[WebMCP] Got ${tools.length} tools`, tools)
-  chrome.runtime.sendMessage({ tools, url: location.href })
+  lastToolsPayload = { tools, url: location.href, updatedAt: Date.now() }
+  console.debug(`[WebMCP] Got ${tools.length} tools`, lastToolsPayload)
+  sendToolsMessage("fresh", lastToolsPayload)
 }
 
 chrome.runtime.onMessage.addListener(({ action, name, inputArgs }, _sender, reply) => {
   try {
     if (action === "LIST_TOOLS") {
+      emitCachedTools()
+
       const modelContextTesting = requireModelContextTesting()
-      listTools()
 
       if (
         !toolsChangedCallbackRegistered &&
         typeof modelContextTesting.registerToolsChangedCallback === "function"
       ) {
-        modelContextTesting.registerToolsChangedCallback(listTools)
+        modelContextTesting.registerToolsChangedCallback(() => {
+          lastToolsPayload = null
+
+          try {
+            listTools()
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error)
+            sendToolsMessage("error", { message })
+          }
+        })
         toolsChangedCallbackRegistered = true
       }
 
-      reply({ ok: true })
+      if (!shouldRefresh()) {
+        console.debug("[WebMCP] Skipping refresh; cache is fresh")
+        reply({ ok: true, cached: true })
+        return
+      }
+
+      try {
+        listTools()
+        reply({ ok: true })
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        sendToolsMessage("error", { message })
+        reply({ error: message })
+      }
+
       return
     }
 

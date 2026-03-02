@@ -13,6 +13,9 @@ body {
 h2 {
   margin-top: 0;
   font-size: 18px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 button {
@@ -192,12 +195,24 @@ button:disabled {
   outline-color: #1d4ed8;
 }
 
+.badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.badge.refreshing {
+  background-color: #dbeafe;
+  color: #1d4ed8;
+}
+
 #toolResults {
   white-space: break-spaces;
   word-break: break-all;
 }
 
-tbody pre {
+tbody.skeleton pre {
   white-space: normal;
 }
 
@@ -205,9 +220,36 @@ tbody.prettify pre {
   white-space: pre-wrap;
 }
 
+tbody.skeleton td {
+  padding: 8px;
+}
+
+tbody.skeleton tr:nth-child(even) {
+  background-color: transparent;
+}
+
+.skeleton-line {
+  height: 16px;
+  border-radius: 4px;
+  background: linear-gradient(90deg, #e5e7eb 25%, #f3f4f6 50%, #e5e7eb 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.2s infinite;
+}
+
+@keyframes shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
 .collapsible-header {
   cursor: pointer;
   display: flex;
+  align-items: center;
+  gap: 8px;
   user-select: none;
 }
 

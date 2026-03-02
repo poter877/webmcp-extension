@@ -1,6 +1,6 @@
 import { createOpenAI } from "@ai-sdk/openai"
 import { dynamicTool, generateText, jsonSchema, stepCountIs } from "ai"
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 
 import "./sidepanel.css"
 
@@ -9,6 +9,8 @@ type ToolItem = {
   description?: string
   inputSchema?: unknown
 }
+
+type LoadingState = "idle" | "warm-cache" | "refreshing"
 
 type PromptAIOptions = {
   prompt: string
@@ -152,6 +154,29 @@ function IndexSidePanel() {
   const [userPrompt, setUserPrompt] = useState("")
   const [promptResults, setPromptResults] = useState("")
   const [isPrompting, setIsPrompting] = useState(false)
+  const [loadingState, setLoadingState] = useState<LoadingState>("idle")
+  const [lastUpdatedAt, setLastUpdatedAt] = useState(0)
+
+  const toolsRef = useRef<ToolItem[]>([])
+  const lastUpdatedAtRef = useRef(lastUpdatedAt)
+
+  useEffect(() => {
+    toolsRef.current = tools
+  }, [tools])
+
+  useEffect(() => {
+    lastUpdatedAtRef.current = lastUpdatedAt
+  }, [lastUpdatedAt])
+
+  const updateTools = (nextTools: ToolItem[]) => {
+    setTools(nextTools)
+    toolsRef.current = nextTools
+  }
+
+  const updateLastUpdatedAt = (timestamp: number) => {
+    lastUpdatedAtRef.current = timestamp
+    setLastUpdatedAt(timestamp)
+  }
 
   const tableRows = useMemo(
     () =>
@@ -163,6 +188,9 @@ function IndexSidePanel() {
       })),
     [tools]
   )
+
+  const shouldShowSkeleton = loadingState !== "idle" && tableRows.length === 0
+  const shouldShowEmptyState = tableRows.length === 0 && !shouldShowSkeleton
 
   const appendPromptLog = (line: string) => {
     setPromptResults((prev) => `${prev}${line}\n`)
@@ -270,27 +298,38 @@ function IndexSidePanel() {
         }
 
         activeTabId = tab.id
+        setLoadingState("refreshing")
         await chrome.tabs.sendMessage(tab.id, { action: "LIST_TOOLS" })
       } catch (error) {
         console.log(error, "获取tools失败")
-        setStatus("Failed to get tools from current page")
+        const hasCachedTools = toolsRef.current.length > 0
+        setStatus(
+          hasCachedTools
+            ? "Failed to refresh tools; showing cached results."
+            : "Failed to get tools from current page"
+        )
+        setLoadingState(hasCachedTools ? "warm-cache" : "idle")
       }
     }
 
     void requestTools()
 
     const onMessage = (
-      { tools: nextTools, url, message }: { tools?: unknown; url?: string; message?: string },
+      {
+        tools: nextTools,
+        url,
+        message,
+        kind,
+        updatedAt
+      }: {
+        tools?: unknown
+        url?: string
+        message?: string
+        kind?: "cache" | "fresh" | "error"
+        updatedAt?: number
+      },
       sender: chrome.runtime.MessageSender
     ) => {
-      if (typeof message === "string" && message.length > 0) {
-        setStatus(message)
-      }
-
-      if (!Array.isArray(nextTools)) {
-        return
-      }
-
       if (
         typeof activeTabId === "number" &&
         typeof sender.tab?.id === "number" &&
@@ -299,8 +338,58 @@ function IndexSidePanel() {
         return
       }
 
-      setTools(nextTools as ToolItem[])
-      setStatus(`Loaded ${nextTools.length} tools${url ? ` from ${url}` : ""}`)
+      const nextTimestamp = typeof updatedAt === "number" ? updatedAt : 0
+      if (nextTimestamp > 0 && nextTimestamp < lastUpdatedAtRef.current) {
+        return
+      }
+
+      if (typeof message === "string" && message.length > 0) {
+        setStatus(message)
+      }
+
+      if (!kind) {
+        if (Array.isArray(nextTools)) {
+          updateTools(nextTools as ToolItem[])
+          setStatus(`Loaded ${nextTools.length} tools${url ? ` from ${url}` : ""}`)
+          if (nextTimestamp > 0) {
+            updateLastUpdatedAt(nextTimestamp)
+          }
+          setLoadingState("idle")
+        }
+        return
+      }
+
+      if (kind === "cache") {
+        if (Array.isArray(nextTools)) {
+          updateTools(nextTools as ToolItem[])
+          setStatus("Showing cached tools…")
+          setLoadingState("warm-cache")
+        }
+        return
+      }
+
+      if (kind === "fresh") {
+        if (Array.isArray(nextTools)) {
+          setLoadingState("refreshing")
+          updateTools(nextTools as ToolItem[])
+          setStatus(`Loaded ${nextTools.length} tools${url ? ` from ${url}` : ""}`)
+          updateLastUpdatedAt(nextTimestamp)
+          setLoadingState("idle")
+        }
+        return
+      }
+
+      if (kind === "error") {
+        setStatus(`Failed to refresh: ${message ?? "Unknown error"}`)
+        if (toolsRef.current.length > 0) {
+          setLoadingState("warm-cache")
+        } else {
+          setLoadingState("idle")
+        }
+        return
+      }
+
+      setLoadingState("idle")
     }
 
     chrome.runtime.onMessage.addListener(onMessage)
@@ -312,7 +401,10 @@ function IndexSidePanel() {
 
   return (
     <div className="container">
-      <h2 className="collapsible-header">WebMCP Tools</h2>
+      <h2 className="collapsible-header">
+        WebMCP Tools
+        {loadingState !== "idle" && <span className="badge refreshing">Updating…</span>}
+      </h2>
       <div className="section-content">
         <div id="status">{status}</div>
 
@@ -325,23 +417,36 @@ function IndexSidePanel() {
                 <th>Input Schema</th>
               </tr>
             </thead>
-            <tbody className={tableRows.length > 0 ? "prettify" : ""} id="tableBody">
-              {tableRows.length === 0 ? (
-                <tr>
-                  <td colSpan={3}>No tools found on current page</td>
-                </tr>
-              ) : (
-                tableRows.map((tool) => (
-                  <tr key={tool.id}>
-                    <td>{tool.name}</td>
-                    <td>{tool.description}</td>
-                    <td>
-                      <pre>{tool.schema}</pre>
+            {shouldShowSkeleton && (
+              <tbody className="skeleton">
+                {[...Array(3)].map((_, idx) => (
+                  <tr key={`skeleton-${idx}`}>
+                    <td colSpan={3}>
+                      <div className="skeleton-line" />
                     </td>
                   </tr>
-                ))
-              )}
-            </tbody>
+                ))}
+              </tbody>
+            )}
+            {!shouldShowSkeleton && (
+              <tbody className={tableRows.length > 0 ? "prettify" : ""} id="tableBody">
+                {shouldShowEmptyState ? (
+                  <tr>
+                    <td colSpan={3}>No tools found on current page</td>
+                  </tr>
+                ) : (
+                  tableRows.map((tool) => (
+                    <tr key={tool.id}>
+                      <td>{tool.name}</td>
+                      <td>{tool.description}</td>
+                      <td>
+                        <pre>{tool.schema}</pre>
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            )}
           </table>
 
           <div id="copyToClipboard">
